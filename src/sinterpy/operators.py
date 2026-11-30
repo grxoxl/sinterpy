@@ -256,3 +256,68 @@ class AcousticStationaryOperator(OperatorBase):
                          dtype=self.dtype,
                          sparse=self.sparse)
         
+
+class ElasticStationaryOperator(OperatorBase):
+    def __init__(self, wavelets, nt, m , dtype, sparse):
+        self.n_stacks = int(m)  # number of seismic items (partial angle stacks)
+        if self.n_stacks <= 0:
+            raise ValueError(f"m must be positive, got m={m}.")
+
+        self.nt = int(nt)
+        if self.nt <= 0:
+            raise ValueError(f"nt must be positive, got nt={nt}.")
+
+        self.dtype = dtype
+        self.sparse = sparse
+
+        wavelets_arr = np.asarray(wavelets, dtype=dtype)
+        if wavelets_arr.ndim == 1:
+            wavelets_arr = np.broadcast_to(wavelets_arr, (self.n_stacks, wavelets_arr.shape[0]))
+        elif wavelets_arr.ndim == 2:
+            if wavelets_arr.shape[0] != self.n_stacks:
+                raise ValueError(
+                    f"wavelets must contain 1 or m items; got shape={wavelets_arr.shape}, m={self.n_stacks}."
+                )
+        else:
+            raise ValueError(f"wavelets must be 1D or 2D, got ndim={wavelets_arr.ndim}, shape={wavelets_arr.shape}.")
+
+        self.wavelets = wavelets_arr
+
+        # Shared first-derivative operator (boundary condition: last row zeros).
+        first_deriv_op = ConvolutionOperator(
+            kernel=np.array([1, -1], dtype=dtype),
+            offset=1,
+            shape=(self.nt, self.nt),
+            dtype=dtype,
+            sparse=sparse,
+        )
+        if first_deriv_op.sparse:
+            data_lil = first_deriv_op.data.tolil()
+            data_lil[-1, :] = 0
+            first_deriv_op.data = data_lil.tocsc()
+        else:
+            first_deriv_op.data[-1, :] = 0
+
+        D = first_deriv_op.data
+
+        if sparse:
+            from scipy.sparse import vstack
+
+            blocks = []
+            blocks_append = blocks.append
+            for i in range(self.n_stacks):
+                w = self.wavelets[i]
+                W = ConvolutionOperator(kernel=w, offset=None, shape=(self.nt, self.nt), dtype=dtype, sparse=True).data
+                blocks_append(0.5 * (W @ D))
+            data = vstack(blocks, format="csc")
+        else:
+            blocks = np.empty((self.n_stacks, self.nt, self.nt), dtype=dtype)
+            for i in range(self.n_stacks):
+                w = self.wavelets[i]
+                W = ConvolutionOperator(kernel=w, offset=None, shape=(self.nt, self.nt), dtype=dtype, sparse=False).data
+                blocks[i] = 0.5 * (W @ D)
+            data = blocks.reshape(self.n_stacks * self.nt, self.nt)
+
+        super().__init__(data, dtype=self.dtype, sparse=self.sparse)
+        
+        
