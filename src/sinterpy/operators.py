@@ -3,13 +3,14 @@
 import numpy as np
 import numpy.typing as npt
 from typing import Tuple, Optional
-from scipy.sparse import csc_array, issparse
+from scipy.sparse import csc_array, issparse, kron, vstack
 from scipy.linalg import toeplitz
 
 from .constants import SPARSE, DTYPE_BASE
 
 
-__all__ = ["ConvolutionOperator", "AcousticStationaryOperator", "OperatorBase"]
+__all__ = ["ConvolutionOperator", "AcousticStationaryOperator", "ElasticStationaryOperator",
+           "OperatorBase", "effective_angle", "aki_richards_coefficients"]
 
 dtype_base = DTYPE_BASE
 sparse = SPARSE
@@ -257,8 +258,27 @@ class AcousticStationaryOperator(OperatorBase):
                          sparse=self.sparse)
         
 
+def effective_angle(theta_min_deg: float, theta_max_deg: float, points: int = 32) -> float:
+    """Возвращает эффективный угол в радианах по среднему квадрату синуса."""
+    if points < 1:
+        raise ValueError("Число точек должно быть положительным.")
+    angles = np.linspace(DTYPE_BASE(theta_min_deg), DTYPE_BASE(theta_max_deg), points, dtype=DTYPE_BASE)
+    return float(np.arcsin(np.sqrt(np.mean(np.sin(np.deg2rad(angles)) ** 2))))
+
+
+def aki_richards_coefficients(theta: float, vs_vp: float | np.ndarray) -> np.ndarray:
+    """Коэффициенты при разностях lnVp, lnVs и lnRho для угла в радианах."""
+    angle = DTYPE_BASE(theta)
+    ratio = np.asarray(vs_vp, dtype=DTYPE_BASE)
+    shear = -DTYPE_BASE(4) * np.square(ratio) * np.square(np.sin(angle))
+    half = DTYPE_BASE(0.5)
+    vp = np.full_like(ratio, half * (1 + np.square(np.tan(angle))))
+    return np.stack((vp, shear, half * (DTYPE_BASE(1) + shear)), axis=-1)
+
+
 class ElasticStationaryOperator(OperatorBase):
-    def __init__(self, wavelets, nt, m , dtype, sparse):
+    def __init__(self, wavelets: np.ndarray, nt: int, m: int, dtype: np.dtype = DTYPE_BASE,
+                 sparse: bool = SPARSE, *, coefficients: np.ndarray | None = None) -> None:
         self.n_stacks = int(m)  # number of seismic items (partial angle stacks)
         if self.n_stacks <= 0:
             raise ValueError(f"m must be positive, got m={m}.")
@@ -267,6 +287,8 @@ class ElasticStationaryOperator(OperatorBase):
         if self.nt <= 0:
             raise ValueError(f"nt must be positive, got nt={nt}.")
 
+        if coefficients is not None and np.dtype(dtype) != np.dtype(DTYPE_BASE):
+            raise ValueError("Для коэффициентов Аки — Ричардса требуется тип float32.")
         self.dtype = dtype
         self.sparse = sparse
 
@@ -300,24 +322,31 @@ class ElasticStationaryOperator(OperatorBase):
 
         D = first_deriv_op.data
 
-        if sparse:
-            from scipy.sparse import vstack
+        if coefficients is not None:
+            coefficients = np.asarray(coefficients, dtype=DTYPE_BASE)
+            shape = (self.n_stacks, self.nt, 3)
+            if coefficients.shape == (self.n_stacks, 3):
+                coefficients = np.broadcast_to(coefficients[:, None, :], shape)
+            elif coefficients.shape != shape:
+                raise ValueError(f"Ожидается форма коэффициентов ({self.n_stacks}, 3) или {shape}.")
+            identity = np.eye(3, dtype=DTYPE_BASE)
+            D = kron(D, identity, format="csr") if sparse else np.kron(D, identity)
+            columns = np.arange(3 * self.nt)
+            rows = columns // 3
 
-            blocks = []
-            blocks_append = blocks.append
-            for i in range(self.n_stacks):
-                w = self.wavelets[i]
-                W = ConvolutionOperator(kernel=w, offset=None, shape=(self.nt, self.nt), dtype=dtype, sparse=True).data
-                blocks_append(0.5 * (W @ D))
-            data = vstack(blocks, format="csc")
-        else:
-            blocks = np.empty((self.n_stacks, self.nt, self.nt), dtype=dtype)
-            for i in range(self.n_stacks):
-                w = self.wavelets[i]
-                W = ConvolutionOperator(kernel=w, offset=None, shape=(self.nt, self.nt), dtype=dtype, sparse=False).data
-                blocks[i] = 0.5 * (W @ D)
-            data = blocks.reshape(self.n_stacks * self.nt, self.nt)
+        blocks = []
+        for i, wavelet in enumerate(self.wavelets):
+            W = ConvolutionOperator(wavelet, shape=(self.nt, self.nt), dtype=dtype, sparse=sparse).data
+            if coefficients is None:
+                blocks.append(0.5 * (W @ D))
+            else:
+                mixing = csc_array((coefficients[i].ravel(), (rows, columns)), shape=(self.nt, 3 * self.nt))
+                if not sparse:
+                    mixing = mixing.toarray()
+                blocks.append(W @ (mixing @ D))
+        data = vstack(blocks, format="csc") if sparse else np.vstack(blocks)
 
         super().__init__(data, dtype=self.dtype, sparse=self.sparse)
+        
         
         
